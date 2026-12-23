@@ -1,10 +1,9 @@
 package main
 
 import (
-	"math"
-	"os"
-	"sync/atomic"
-	"time"
+	"context"
+	"errors"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -16,7 +15,7 @@ import (
 func main() {
 	a := app.NewWithID("com.cfmpv.client")
 	w := a.NewWindow("MPV Sync")
-	w.Resize(fyne.NewSize(520, 320))
+	w.Resize(fyne.NewSize(560, 360))
 
 	prefs := a.Preferences()
 
@@ -25,167 +24,156 @@ func main() {
 	workerEntry.SetText(prefs.StringWithFallback("worker_url", ""))
 
 	roomEntry := widget.NewEntry()
-	roomEntry.SetPlaceHolder("کد اتاق مثلاً movie-night")
+	roomEntry.SetPlaceHolder("Room code, e.g. movie-night")
 	roomEntry.SetText(prefs.StringWithFallback("room_id", "default-room"))
 
 	mediaEntry := widget.NewEntry()
-	mediaEntry.SetPlaceHolder("مسیر فایل لوکال یا لینک مستقیم HTTP/HTTPS")
+	mediaEntry.SetPlaceHolder("Local file path or direct HTTP/HTTPS link")
 
 	mpvEntry := widget.NewEntry()
-	mpvEntry.SetPlaceHolder("اختیاری: مسیر mpv / mpv.exe پورتابل")
+	mpvEntry.SetPlaceHolder("Optional: path to a portable mpv / mpv.exe")
 	mpvEntry.SetText(prefs.StringWithFallback("mpv_path", ""))
 
-	statusLabel := widget.NewLabel("وضعیت: آماده")
+	statusLabel := widget.NewLabel("")
+	statusLabel.Wrapping = fyne.TextWrapWord
+	setStatus := func(s string) { statusLabel.SetText("Status: " + s) }
+	setStatus("Ready")
 
+	// The running session. These are only touched on the UI goroutine.
 	var (
-		mpvCtrl     *MPVController
-		syncClient  *SyncClient
-		lastTime    atomic.Uint64
-		lastPaused  atomic.Bool
-		lastSeekEvt time.Time
+		session *Session
+		cancel  context.CancelFunc
+		done    chan struct{}
 	)
 
-	pickFileBtn := widget.NewButton("انتخاب فایل", func() {
-		dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
-			if err == nil && rc != nil {
-				mediaEntry.SetText(rc.URI().Path())
-				_ = rc.Close()
-			}
-		}, w)
-	})
-
-	pickMPVBtn := widget.NewButton("فایل mpv", func() {
-		dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
-			if err == nil && rc != nil {
-				mpvEntry.SetText(rc.URI().Path())
-				_ = rc.Close()
-			}
-		}, w)
-	})
-
-	var launchBtn *widget.Button
-	var stopBtn *widget.Button
-
-	stopAll := func() {
-		if syncClient != nil {
-			syncClient.Close()
-			syncClient = nil
+	var launchBtn, stopBtn, resyncBtn *widget.Button
+	running := func(on bool) {
+		if on {
+			launchBtn.Disable()
+			stopBtn.Enable()
+			resyncBtn.Enable()
+		} else {
+			launchBtn.Enable()
+			stopBtn.Disable()
+			resyncBtn.Disable()
 		}
-		if mpvCtrl != nil {
-			mpvCtrl.Stop()
-			mpvCtrl = nil
-		}
-		statusLabel.SetText("وضعیت: متوقف شد")
-		launchBtn.Enable()
-		stopBtn.Disable()
 	}
 
-	launchBtn = widget.NewButton("شروع و سینک", func() {
-		workerURL := workerEntry.Text
-		room := roomEntry.Text
-		media := mediaEntry.Text
-		customMPV := mpvEntry.Text
-
-		if workerURL == "" || room == "" || media == "" {
-			dialog.ShowInformation("ناقص", "آدرس Worker، کد اتاق و فایل/لینک را وارد کنید.", w)
+	launchBtn = widget.NewButton("Start and sync", func() {
+		cfg := Config{
+			WorkerURL: strings.TrimSpace(workerEntry.Text),
+			Room:      strings.TrimSpace(roomEntry.Text),
+			Media:     strings.TrimSpace(mediaEntry.Text),
+			MPVPath:   strings.TrimSpace(mpvEntry.Text),
+		}
+		if cfg.WorkerURL == "" || cfg.Room == "" || cfg.Media == "" {
+			dialog.ShowInformation("Missing information", "Enter the Worker URL, the room code and a file or link.", w)
 			return
 		}
 
-		prefs.SetString("worker_url", workerURL)
-		prefs.SetString("room_id", room)
-		prefs.SetString("mpv_path", customMPV)
+		prefs.SetString("worker_url", cfg.WorkerURL)
+		prefs.SetString("room_id", cfg.Room)
+		prefs.SetString("mpv_path", cfg.MPVPath)
 
-		mpvBin, err := resolveMPV(customMPV)
-		if err != nil {
-			dialog.ShowError(err, w)
-			return
-		}
+		ctx, c := context.WithCancel(context.Background())
+		cancel = c
+		finished := make(chan struct{})
+		done = finished
+		session = NewSession(cfg, func(st string) {
+			fyne.Do(func() {
+				if ctx.Err() == nil {
+					setStatus(st)
+				}
+			})
+		})
+		running(true)
 
-		launchBtn.Disable()
-		stopBtn.Enable()
-
-		syncClient = NewSyncClient(
-			func(msg SyncMessage) {
-				if mpvCtrl == nil {
+		go func(s *Session) {
+			err := s.Run(ctx)
+			c()
+			close(finished)
+			fyne.Do(func() {
+				if session != s {
 					return
 				}
-				syncClient.SuppressLocalFor(600 * time.Millisecond)
-				switch msg.Action {
-				case "pause":
-					lastPaused.Store(msg.Paused)
-					_ = mpvCtrl.SetPause(msg.Paused)
-				case "seek":
-					lastTime.Store(math.Float64bits(msg.Time))
-					_ = mpvCtrl.Seek(msg.Time)
-				case "state":
-					lastPaused.Store(msg.Paused)
-					lastTime.Store(math.Float64bits(msg.Time))
-					_ = mpvCtrl.SetPause(msg.Paused)
-					_ = mpvCtrl.Seek(msg.Time)
+				session = nil
+				running(false)
+				setStatus("Stopped")
+				if err != nil {
+					dialog.ShowError(err, w)
 				}
-			},
-			func(st string) {
-				fyne.Do(func() { statusLabel.SetText("وضعیت: " + st) })
-			},
-		)
-
-		if err := syncClient.Connect(workerURL, room); err != nil {
-			dialog.ShowError(err, w)
-			stopAll()
-			return
-		}
-
-		mpvCtrl = NewMPVController(mpvBin, ipcAddress(room), func(ev MPVEvent) {
-			if ev.Event != "property-change" || syncClient == nil || syncClient.IsSuppressed() {
-				return
-			}
-			switch ev.Name {
-			case "pause":
-				if p, ok := ev.Data.(bool); ok && p != lastPaused.Load() {
-					lastPaused.Store(p)
-					cur := math.Float64frombits(lastTime.Load())
-					syncClient.Send(SyncMessage{Action: "pause", Paused: p, Time: cur})
-				}
-			case "time-pos":
-				if t, ok := ev.Data.(float64); ok {
-					prev := math.Float64frombits(lastTime.Load())
-					lastTime.Store(math.Float64bits(t))
-					// پرش ناگهانی بیشتر از ۲ ثانیه را seek محسوب می‌کنیم
-					if math.Abs(t-prev) > 2.0 && time.Since(lastSeekEvt) > 500*time.Millisecond {
-						lastSeekEvt = time.Now()
-						syncClient.Send(SyncMessage{Action: "seek", Time: t, Paused: lastPaused.Load()})
-					}
-				}
-			}
-		})
-
-		if _, err := os.Stat(media); err != nil {
-			// اگر فایل لوکال نبود، فرض را روی لینک مستقیم می‌گذاریم
-		}
-
-		if err := mpvCtrl.Start(media); err != nil {
-			dialog.ShowError(err, w)
-			stopAll()
-		}
+			})
+		}(session)
 	})
 
-	stopBtn = widget.NewButton("توقف", stopAll)
-	stopBtn.Disable()
+	// stop cancels the session and waits until mpv is gone.
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			<-done
+		}
+	}
+
+	stopBtn = widget.NewButton("Stop", func() {
+		if cancel != nil {
+			cancel()
+			setStatus("Stopping...")
+		}
+	})
+	resyncBtn = widget.NewButton("Resync", func() {
+		if session != nil {
+			session.Resync()
+		}
+	})
+	running(false)
+
+	// browse opens the system file dialog without freezing the window.
+	browse := func(kind pickKind, target *widget.Entry) *widget.Button {
+		var btn *widget.Button
+		btn = widget.NewButton("Browse...", func() {
+			btn.Disable()
+			go func() {
+				path, err := pickFile(kind)
+				fyne.Do(func() {
+					btn.Enable()
+					switch {
+					case errors.Is(err, errNoNativePicker):
+						showFallbackPicker(w, target)
+					case err != nil:
+						dialog.ShowError(err, w)
+					case path != "":
+						target.SetText(path)
+					}
+				})
+			}()
+		})
+		return btn
+	}
 
 	form := container.NewVBox(
-		widget.NewLabel("آدرس Cloudflare Worker:"),
+		widget.NewLabel("Cloudflare Worker URL:"),
 		workerEntry,
-		widget.NewLabel("کد اتاق (Room):"),
+		widget.NewLabel("Room code:"),
 		roomEntry,
-		widget.NewLabel("فایل لوکال یا لینک مستقیم:"),
-		container.NewBorder(nil, nil, nil, pickFileBtn, mediaEntry),
-		widget.NewLabel("مسیر mpv پورتابل (اختیاری):"),
-		container.NewBorder(nil, nil, nil, pickMPVBtn, mpvEntry),
-		container.NewGridWithColumns(2, launchBtn, stopBtn),
+		widget.NewLabel("Local file or direct link:"),
+		container.NewBorder(nil, nil, nil, browse(pickMedia, mediaEntry), mediaEntry),
+		widget.NewLabel("Portable mpv path (optional):"),
+		container.NewBorder(nil, nil, nil, browse(pickProgram, mpvEntry), mpvEntry),
+		container.NewGridWithColumns(3, launchBtn, resyncBtn, stopBtn),
 		statusLabel,
 	)
 
 	w.SetContent(container.NewPadded(form))
-	w.SetOnClosed(stopAll)
+	w.SetOnClosed(stop)
 	w.ShowAndRun()
+}
+
+// showFallbackPicker is used only when the system has no file dialog.
+func showFallbackPicker(w fyne.Window, target *widget.Entry) {
+	dialog.ShowFileOpen(func(rc fyne.URIReadCloser, err error) {
+		if err == nil && rc != nil {
+			target.SetText(rc.URI().Path())
+			_ = rc.Close()
+		}
+	}, w)
 }

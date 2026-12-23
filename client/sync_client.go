@@ -3,125 +3,190 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 )
 
-type SyncMessage struct {
-	Action string  `json:"action"` // "pause" | "seek" | "state"
-	Time   float64 `json:"time"`
-	Paused bool    `json:"paused"`
-	TS     int64   `json:"ts"`
+const (
+	dialTimeout  = 10 * time.Second
+	writeTimeout = 3 * time.Second
+	pingEvery    = 20 * time.Second
+	maxBackoff   = 15 * time.Second
+)
+
+// Must match the route regexp of the Worker.
+var roomPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// roomEndpoint turns user input into the WebSocket URL of a room.
+func roomEndpoint(workerURL, room string) (string, error) {
+	if !roomPattern.MatchString(room) {
+		return "", errors.New("the room code may only contain letters, digits, '-' and '_' (max 64)")
+	}
+	raw := strings.TrimSpace(workerURL)
+	if !strings.Contains(raw, "://") {
+		raw = "wss://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid Worker URL: %q", workerURL)
+	}
+	switch u.Scheme {
+	case "https", "wss":
+		u.Scheme = "wss"
+	case "http", "ws":
+		u.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("unsupported Worker URL scheme: %q", u.Scheme)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/room/" + room
+	u.RawPath, u.RawQuery, u.Fragment = "", "", ""
+	return u.String(), nil
 }
 
+// syncEvent is either a connection change or a message from the Worker.
+type syncEvent struct {
+	connected    bool
+	disconnected bool
+	msg          *SyncMessage
+}
+
+// SyncClient keeps one room connection alive and reconnects when it drops.
 type SyncClient struct {
-	conn          *websocket.Conn
-	cancel        context.CancelFunc
-	mu            sync.Mutex
-	suppressUntil time.Time
-	onRemote      func(SyncMessage)
-	onStatus      func(string)
+	events chan syncEvent
+	out    chan SyncMessage
 }
 
-func NewSyncClient(onRemote func(SyncMessage), onStatus func(string)) *SyncClient {
-	return &SyncClient{onRemote: onRemote, onStatus: onStatus}
-}
-
-func (s *SyncClient) Connect(workerURL, room string) error {
-	base := strings.TrimRight(workerURL, "/")
-	if strings.HasPrefix(base, "https://") {
-		base = "wss://" + strings.TrimPrefix(base, "https://")
-	} else if strings.HasPrefix(base, "http://") {
-		base = "ws://" + strings.TrimPrefix(base, "http://")
-	}
-	endpoint := fmt.Sprintf("%s/room/%s", base, room)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	conn, _, err := websocket.Dial(ctx, endpoint, nil)
+// DialRoom connects once (so configuration errors are reported immediately)
+// and then maintains the connection until ctx is cancelled.
+func DialRoom(ctx context.Context, endpoint string) (*SyncClient, error) {
+	conn, err := dial(ctx, endpoint)
 	if err != nil {
-		cancel()
-		return err
+		return nil, fmt.Errorf("could not connect to the Worker: %w", err)
 	}
-
-	s.mu.Lock()
-	s.conn = conn
-	s.cancel = cancel
-	s.mu.Unlock()
-
-	if s.onStatus != nil {
-		s.onStatus("متصل شد (Synced)")
-	}
-	go s.readLoop(ctx, conn)
-	return nil
+	s := &SyncClient{events: make(chan syncEvent, 64), out: make(chan SyncMessage, 64)}
+	go s.run(ctx, endpoint, conn)
+	return s, nil
 }
 
-func (s *SyncClient) SuppressLocalFor(d time.Duration) {
-	s.mu.Lock()
-	s.suppressUntil = time.Now().Add(d)
-	s.mu.Unlock()
-}
-
-func (s *SyncClient) IsSuppressed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return time.Now().Before(s.suppressUntil)
-}
-
-func (s *SyncClient) Send(msg SyncMessage) {
-	if s.IsSuppressed() {
-		return
-	}
-	msg.TS = time.Now().UnixMilli()
-	raw, err := json.Marshal(msg)
-	if err != nil {
-		return
-	}
-
-	s.mu.Lock()
-	conn := s.conn
-	s.mu.Unlock()
-	if conn == nil {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func dial(ctx context.Context, endpoint string) (*websocket.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	_ = conn.Write(ctx, websocket.MessageText, raw)
+	conn, _, err := websocket.Dial(ctx, endpoint, nil)
+	return conn, err
 }
 
-func (s *SyncClient) readLoop(ctx context.Context, conn *websocket.Conn) {
+// Send queues a message without blocking the caller.
+func (s *SyncClient) Send(msg SyncMessage) {
+	select {
+	case s.out <- msg:
+	default: // the connection is stuck; a reconnect will resynchronize
+	}
+}
+
+func (s *SyncClient) emit(ctx context.Context, ev syncEvent) {
+	select {
+	case s.events <- ev:
+	case <-ctx.Done():
+	}
+}
+
+func (s *SyncClient) run(ctx context.Context, endpoint string, conn *websocket.Conn) {
+	backoff := time.Second
+	for {
+		if conn != nil {
+			// Drop updates from before this connection; they are stale.
+			for len(s.out) > 0 {
+				<-s.out
+			}
+			s.emit(ctx, syncEvent{connected: true})
+			s.serve(ctx, conn)
+			if ctx.Err() != nil {
+				return
+			}
+			s.emit(ctx, syncEvent{disconnected: true})
+			backoff = time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		var err error
+		if conn, err = dial(ctx, endpoint); err != nil {
+			conn = nil
+			backoff = min(backoff*2, maxBackoff)
+		}
+	}
+}
+
+// serve pumps one connection until it fails or ctx is cancelled.
+func (s *SyncClient) serve(ctx context.Context, conn *websocket.Conn) {
+	connCtx, cancel := context.WithCancel(context.Background())
+	readDone := make(chan struct{})
 	defer func() {
-		if s.onStatus != nil {
-			s.onStatus("قطع شد")
+		cancel()
+		_ = conn.CloseNow()
+		<-readDone
+	}()
+
+	go func() {
+		defer close(readDone)
+		for {
+			_, data, err := conn.Read(connCtx)
+			if err != nil {
+				return
+			}
+			var msg SyncMessage
+			if json.Unmarshal(data, &msg) == nil {
+				s.emit(ctx, syncEvent{msg: &msg})
+			}
 		}
 	}()
+
+	// Pings run beside the writer so a slow pong never delays an update.
+	go func() {
+		t := time.NewTicker(pingEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-t.C:
+				pctx, pcancel := context.WithTimeout(connCtx, dialTimeout)
+				err := conn.Ping(pctx)
+				pcancel()
+				if err != nil {
+					_ = conn.CloseNow() // makes Read fail, which triggers a reconnect
+					return
+				}
+			}
+		}
+	}()
+
 	for {
-		_, data, err := conn.Read(ctx)
-		if err != nil {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close(websocket.StatusNormalClosure, "bye")
 			return
+		case <-readDone:
+			return
+		case msg := <-s.out:
+			raw, err := json.Marshal(msg)
+			if err != nil {
+				continue
+			}
+			wctx, wcancel := context.WithTimeout(connCtx, writeTimeout)
+			err = conn.Write(wctx, websocket.MessageText, raw)
+			wcancel()
+			if err != nil {
+				return
+			}
 		}
-		var msg SyncMessage
-		if err := json.Unmarshal(data, &msg); err == nil && s.onRemote != nil {
-			s.onRemote(msg)
-		}
-	}
-}
-
-func (s *SyncClient) Close() {
-	s.mu.Lock()
-	cancel := s.cancel
-	conn := s.conn
-	s.conn = nil
-	s.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if conn != nil {
-		_ = conn.Close(websocket.StatusNormalClosure, "bye")
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,11 +9,19 @@ import (
 	"runtime"
 )
 
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// resolveMPV picks the mpv binary: the user's choice, then a portable copy next
+// to the app, then PATH.
 func resolveMPV(customPath string) (string, error) {
 	if customPath != "" {
-		if info, err := os.Stat(customPath); err == nil && !info.IsDir() {
-			return customPath, nil
+		if !isFile(customPath) {
+			return "", fmt.Errorf("mpv path is not a file: %s", customPath)
 		}
+		return filepath.Abs(customPath)
 	}
 
 	name := "mpv"
@@ -22,13 +31,12 @@ func resolveMPV(customPath string) (string, error) {
 
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
-		candidates := []string{
+		for _, p := range []string{
 			filepath.Join(dir, name),
 			filepath.Join(dir, "mpv", name),
 			filepath.Join(dir, "bin", name),
-		}
-		for _, p := range candidates {
-			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		} {
+			if isFile(p) {
 				return p, nil
 			}
 		}
@@ -38,5 +46,5 @@ func resolveMPV(customPath string) (string, error) {
 		return p, nil
 	}
 
-	return "", fmt.Errorf("mpv پیدا نشد؛ کنار اپ بگذارید یا مسیر دستی را انتخاب کنید")
+	return "", errors.New("mpv was not found; place it next to the app or select it manually")
 }

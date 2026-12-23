@@ -2,141 +2,162 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
 	"os/exec"
-	"runtime"
-	"sync"
 	"time"
 )
 
-type MPVEvent struct {
-	Event string  `json:"event"`
-	Name  string  `json:"name"`
-	Data  any     `json:"data"`
+// request_id values of the property queries; their replies are matched on these.
+const (
+	queryPauseID  = 101
+	queryPosID    = 102
+	queryLoadedID = 103
+)
+
+const (
+	ipcStartTimeout = 10 * time.Second
+	ipcWriteTimeout = 2 * time.Second
+	quitGrace       = 2 * time.Second
+)
+
+// MPVMessage is an event or a command reply read from mpv's JSON IPC.
+type MPVMessage struct {
+	Event     string `json:"event"`
+	Name      string `json:"name"`
+	Data      any    `json:"data"`
+	Reason    string `json:"reason"`
+	RequestID int    `json:"request_id"`
+	Error     string `json:"error"`
 }
 
+// MPVController owns one mpv process and its IPC connection.
 type MPVController struct {
-	binPath string
-	ipcAddr string
-	cmd     *exec.Cmd
-	conn    net.Conn
-	mu      sync.Mutex
-	reqID   int
-	onEvent func(MPVEvent)
-	done    chan struct{}
+	cmd      *exec.Cmd
+	ipcAddr  string
+	conn     net.Conn
+	messages chan MPVMessage
+	exited   chan struct{} // closed when the process has ended
+	stopped  chan struct{} // closed by Stop
+	cleanup  func()
 }
 
-func NewMPVController(binPath, ipcAddr string, onEvent func(MPVEvent)) *MPVController {
-	return &MPVController{
-		binPath: binPath,
-		ipcAddr: ipcAddr,
-		onEvent: onEvent,
-		done:    make(chan struct{}),
-	}
-}
-
-func (m *MPVController) Start(media string) error {
-	if runtime.GOOS != "windows" {
-		_ = os.Remove(m.ipcAddr)
+// StartMPV launches mpv and connects to its IPC server.
+func StartMPV(ctx context.Context, binPath, media string, extraArgs ...string) (*MPVController, error) {
+	ipcAddr, cleanup, err := newIPCAddress()
+	if err != nil {
+		return nil, err
 	}
 
-	m.cmd = buildMPVCmd(m.binPath, m.ipcAddr, media)
-	if err := m.cmd.Start(); err != nil {
-		return err
+	cmd := buildMPVCmd(binPath, ipcAddr, media, extraArgs)
+	if err := cmd.Start(); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("could not start mpv: %w", err)
 	}
 
-	var conn net.Conn
-	var err error
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err = dialMPV(m.ipcAddr)
-		if err == nil {
+	m := &MPVController{
+		cmd:      cmd,
+		ipcAddr:  ipcAddr,
+		messages: make(chan MPVMessage, 256),
+		exited:   make(chan struct{}),
+		stopped:  make(chan struct{}),
+		cleanup:  cleanup,
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(m.exited)
+	}()
+
+	deadline := time.After(ipcStartTimeout)
+	for {
+		if m.conn, err = dialMPV(ipcAddr); err == nil {
 			break
 		}
-		time.Sleep(120 * time.Millisecond)
+		select {
+		case <-m.exited:
+			cleanup()
+			return nil, fmt.Errorf("mpv exited during startup; check the mpv path")
+		case <-ctx.Done():
+			m.Stop()
+			return nil, ctx.Err()
+		case <-deadline:
+			m.Stop()
+			return nil, fmt.Errorf("could not connect to the mpv IPC server: %w", err)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("اتصال به IPC پلیر ممکن نشد: %w", err)
+
+	go m.readLoop()
+
+	for i, property := range []string{"pause", "time-pos", "duration"} {
+		m.command("observe_property", i+1, property)
 	}
-
-	m.mu.Lock()
-	m.conn = conn
-	m.mu.Unlock()
-
-	go m.readLoop(conn)
-
-	// ثبت propertyهای مورد نیاز برای سینک
-	_ = m.SendCommand([]any{"observe_property", 1, "pause"})
-	_ = m.SendCommand([]any{"observe_property", 2, "time-pos"})
-	return nil
+	// The file may have loaded before we connected, so ask for its state too.
+	m.send(queryLoadedID, "get_property", "seekable")
+	return m, nil
 }
 
-func (m *MPVController) SendCommand(cmd []any) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.conn == nil {
-		return nil
+// send writes one command. A broken pipe means mpv is exiting, which is
+// reported through Exited, so write errors are not returned.
+func (m *MPVController) send(requestID int, args ...any) {
+	b, err := json.Marshal(map[string]any{"command": args, "request_id": requestID})
+	if err != nil || m.conn == nil {
+		return
 	}
-	m.reqID++
-	payload := map[string]any{
-		"command":    cmd,
-		"request_id": m.reqID,
-	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	_, err = m.conn.Write(b)
-	return err
+	_ = m.conn.SetWriteDeadline(time.Now().Add(ipcWriteTimeout))
+	_, _ = m.conn.Write(append(b, '\n'))
 }
 
-func (m *MPVController) SetPause(paused bool) error {
-	return m.SendCommand([]any{"set_property", "pause", paused})
+func (m *MPVController) command(args ...any) { m.send(0, args...) }
+
+func (m *MPVController) SetPause(paused bool) { m.command("set_property", "pause", paused) }
+
+func (m *MPVController) Seek(seconds float64) { m.command("seek", seconds, "absolute+exact") }
+
+func (m *MPVController) ShowText(text string) { m.command("show-text", text, 2500) }
+
+func (m *MPVController) Query(property string) {
+	id := queryPosID
+	if property == "pause" {
+		id = queryPauseID
+	}
+	m.send(id, "get_property", property)
 }
 
-func (m *MPVController) Seek(seconds float64) error {
-	return m.SendCommand([]any{"set_property", "time-pos", seconds})
-}
+func (m *MPVController) Messages() <-chan MPVMessage { return m.messages }
 
-func (m *MPVController) readLoop(conn net.Conn) {
-	scanner := bufio.NewScanner(conn)
+func (m *MPVController) Exited() <-chan struct{} { return m.exited }
+
+func (m *MPVController) readLoop() {
+	scanner := bufio.NewScanner(m.conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		select {
-		case <-m.done:
-			return
-		default:
+		var msg MPVMessage
+		if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+			continue
 		}
-		var ev MPVEvent
-		if err := json.Unmarshal(scanner.Bytes(), &ev); err == nil && ev.Event != "" {
-			if m.onEvent != nil {
-				m.onEvent(ev)
-			}
+		select {
+		case m.messages <- msg:
+		case <-m.stopped:
+			return
 		}
 	}
 }
 
+// Stop asks mpv to quit and kills it if it does not. It must be called once.
 func (m *MPVController) Stop() {
+	close(m.stopped)
+	m.command("quit")
 	select {
-	case <-m.done:
-	default:
-		close(m.done)
+	case <-m.exited:
+	case <-time.After(quitGrace):
+		_ = m.cmd.Process.Kill()
+		<-m.exited
 	}
-	m.mu.Lock()
 	if m.conn != nil {
 		_ = m.conn.Close()
-		m.conn = nil
 	}
-	m.mu.Unlock()
-	if m.cmd != nil && m.cmd.Process != nil {
-		_ = m.cmd.Process.Kill()
-		_, _ = m.cmd.Process.Wait()
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Remove(m.ipcAddr)
-	}
+	m.cleanup()
 }
