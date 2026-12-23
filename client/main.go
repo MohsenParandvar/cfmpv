@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"strings"
 
@@ -9,13 +11,14 @@ import (
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
 func main() {
 	a := app.NewWithID("com.cfmpv.client")
+	a.Settings().SetTheme(appTheme{theme.DefaultTheme()})
 	w := a.NewWindow("MPV Sync")
-	w.Resize(fyne.NewSize(560, 360))
 
 	prefs := a.Preferences()
 
@@ -24,19 +27,20 @@ func main() {
 	workerEntry.SetText(prefs.StringWithFallback("worker_url", ""))
 
 	roomEntry := widget.NewEntry()
-	roomEntry.SetPlaceHolder("Room code, e.g. movie-night")
+	roomEntry.SetPlaceHolder("e.g. movie-night")
 	roomEntry.SetText(prefs.StringWithFallback("room_id", "default-room"))
 
 	mediaEntry := widget.NewEntry()
-	mediaEntry.SetPlaceHolder("Local file path or direct HTTP/HTTPS link")
+	mediaEntry.SetPlaceHolder("Choose a file or paste an HTTP/HTTPS link")
 
 	mpvEntry := widget.NewEntry()
-	mpvEntry.SetPlaceHolder("Optional: path to a portable mpv / mpv.exe")
+	mpvEntry.SetPlaceHolder("Leave empty to find mpv automatically")
 	mpvEntry.SetText(prefs.StringWithFallback("mpv_path", ""))
 
 	statusLabel := widget.NewLabel("")
-	statusLabel.Wrapping = fyne.TextWrapWord
-	setStatus := func(s string) { statusLabel.SetText("Status: " + s) }
+	statusLabel.Truncation = fyne.TextTruncateEllipsis
+	statusIcon := widget.NewIcon(theme.InfoIcon())
+	setStatus := statusLabel.SetText
 	setStatus("Ready")
 
 	// The running session. These are only touched on the UI goroutine.
@@ -52,14 +56,16 @@ func main() {
 			launchBtn.Disable()
 			stopBtn.Enable()
 			resyncBtn.Enable()
+			statusIcon.SetResource(theme.MediaPlayIcon())
 		} else {
 			launchBtn.Enable()
 			stopBtn.Disable()
 			resyncBtn.Disable()
+			statusIcon.SetResource(theme.InfoIcon())
 		}
 	}
 
-	launchBtn = widget.NewButton("Start and sync", func() {
+	launchBtn = widget.NewButtonWithIcon("Start and sync", theme.MediaPlayIcon(), func() {
 		cfg := Config{
 			WorkerURL: strings.TrimSpace(workerEntry.Text),
 			Room:      strings.TrimSpace(roomEntry.Text),
@@ -114,23 +120,24 @@ func main() {
 		}
 	}
 
-	stopBtn = widget.NewButton("Stop", func() {
+	stopBtn = widget.NewButtonWithIcon("Stop", theme.MediaStopIcon(), func() {
 		if cancel != nil {
 			cancel()
 			setStatus("Stopping...")
 		}
 	})
-	resyncBtn = widget.NewButton("Resync", func() {
+	resyncBtn = widget.NewButtonWithIcon("Resync", theme.ViewRefreshIcon(), func() {
 		if session != nil {
 			session.Resync()
 		}
 	})
+	launchBtn.Importance = widget.HighImportance
 	running(false)
 
 	// browse opens the system file dialog without freezing the window.
 	browse := func(kind pickKind, target *widget.Entry) *widget.Button {
 		var btn *widget.Button
-		btn = widget.NewButton("Browse...", func() {
+		btn = widget.NewButtonWithIcon("Browse", theme.FolderOpenIcon(), func() {
 			btn.Disable()
 			go func() {
 				path, err := pickFile(kind)
@@ -150,20 +157,39 @@ func main() {
 		return btn
 	}
 
-	form := container.NewVBox(
-		widget.NewLabel("Cloudflare Worker URL:"),
-		workerEntry,
-		widget.NewLabel("Room code:"),
-		roomEntry,
-		widget.NewLabel("Local file or direct link:"),
+	// A random code is much harder to guess than a typed one.
+	randomBtn := widget.NewButtonWithIcon("Random", theme.ViewRefreshIcon(), func() {
+		if session == nil {
+			b := make([]byte, 6)
+			_, _ = rand.Read(b)
+			roomEntry.SetText(hex.EncodeToString(b))
+		}
+	})
+	copyBtn := widget.NewButtonWithIcon("", theme.ContentCopyIcon(), func() {
+		a.Clipboard().SetContent(roomEntry.Text)
+	})
+
+	room := widget.NewCard("", "Room", widget.NewForm(
+		widget.NewFormItem("Worker URL", workerEntry),
+		widget.NewFormItem("Room code", container.NewBorder(nil, nil, nil,
+			container.NewHBox(copyBtn, randomBtn), roomEntry)),
+	))
+	video := widget.NewCard("", "Video", container.NewVBox(
 		container.NewBorder(nil, nil, nil, browse(pickMedia, mediaEntry), mediaEntry),
-		widget.NewLabel("Portable mpv path (optional):"),
-		container.NewBorder(nil, nil, nil, browse(pickProgram, mpvEntry), mpvEntry),
+		widget.NewAccordion(widget.NewAccordionItem("Advanced: custom mpv path",
+			container.NewBorder(nil, nil, nil, browse(pickProgram, mpvEntry), mpvEntry))),
+	))
+
+	content := container.NewVBox(
+		room,
+		video,
 		container.NewGridWithColumns(3, launchBtn, resyncBtn, stopBtn),
-		statusLabel,
+		widget.NewSeparator(),
+		container.NewBorder(nil, nil, statusIcon, nil, statusLabel),
 	)
 
-	w.SetContent(container.NewPadded(form))
+	w.SetContent(container.NewPadded(content))
+	w.Resize(fyne.NewSize(600, content.MinSize().Height))
 	w.SetOnClosed(stop)
 	w.ShowAndRun()
 }
