@@ -1,4 +1,4 @@
-module mpvsync
+module cfmpv
 
 go 1.23
 
