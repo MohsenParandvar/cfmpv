@@ -48,7 +48,7 @@ once, then try again.
 Download and run it:
 
 ```sh
-curl -L https://github.com/MohsenParandvar/cfmpv/releases/latest/download/cfmpv-server-linux-amd64.tar.gz | tar xz
+curl -L https://github.com/MohsenParandvar/cfmpv/releases/download/v0.2.0/cfmpv-server-linux-amd64.tar.gz | tar xz
 ./cfmpv-server
 ```
 
