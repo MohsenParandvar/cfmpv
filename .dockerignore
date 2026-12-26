@@ -1,0 +1,4 @@
+.git
+client
+worker/node_modules
+worker/.wrangler

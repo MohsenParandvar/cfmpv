@@ -144,3 +144,45 @@ func TestMediaValidationAndArgs(t *testing.T) {
 		t.Error("media must follow --")
 	}
 }
+
+func TestSlowSeekIsNotEchoed(t *testing.T) {
+	h := newHarness()
+	h.joined(false, 10)
+	h.OnRemote(SyncMessage{Action: actionSeek, Time: 100})
+	h.clock = h.clock.Add(6 * time.Second) // the stream needed a while
+	h.OnSeekPosition(100.1)
+	if len(h.sent) != 0 {
+		t.Fatalf("slow seek published: %v", h.sent)
+	}
+	h.OnSeekPosition(60) // the user really seeks
+	if len(h.sent) != 1 {
+		t.Fatalf("user seek lost: %v", h.sent)
+	}
+}
+
+func TestCatchUpAfterBuffering(t *testing.T) {
+	h := newHarness()
+	h.joined(false, 0)
+	h.clock = h.clock.Add(20 * time.Second)
+	h.OnTimePos(12)
+	h.OnBuffered()
+	h.OnTimePos(12)
+	h.OnBuffered() // cooling down
+	if len(h.player.seeks) != 1 || h.player.seeks[0] != 20 || len(h.sent) != 0 {
+		t.Fatalf("seeks %v, sent %v", h.player.seeks, h.sent)
+	}
+}
+
+func TestInviteLink(t *testing.T) {
+	link, err := inviteLink("wss://x.workers.dev/", "a-1")
+	if err != nil || link != "https://x.workers.dev/#a-1" {
+		t.Fatal(link, err)
+	}
+	server, room, ok := parseInvite(" " + link + " ")
+	if !ok || server != "https://x.workers.dev" || room != "a-1" {
+		t.Fatal(server, room, ok)
+	}
+	if _, _, ok := parseInvite("/tmp/a#b"); ok {
+		t.Fatal("not an invite")
+	}
+}

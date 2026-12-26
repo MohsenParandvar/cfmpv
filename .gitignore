@@ -1,5 +1,8 @@
 client/cfmpv
 client/cfmpv.exe
+/cfmpv
+/cfmpv.exe
+/cfmpv-server
 worker/node_modules/
 worker/.wrangler/
 dist/

@@ -30,6 +30,10 @@ const (
 	// Differences smaller than these are network jitter, not a user action.
 	playingTolerance = 1.5
 	pausedTolerance  = 0.5
+
+	// After buffering, jump only when this far behind, and not too often.
+	bufferedTolerance = 3.0
+	bufferedCooldown  = 30 * time.Second
 )
 
 // Player is what the engine needs from mpv.
@@ -62,6 +66,11 @@ type Engine struct {
 	paused   bool
 	pos      float64
 	duration float64
+
+	// Target of our last seek, while mpv may still report having reached it.
+	ownSeek    float64
+	hasOwnSeek bool
+	lastCatch  time.Time
 
 	seq     int64
 	pending int // updates sent but not yet acknowledged
@@ -105,7 +114,7 @@ func (e *Engine) apply() {
 	}
 	if math.Abs(e.pos-target) > tolerance {
 		e.player.Seek(target)
-		e.pos = target
+		e.pos, e.ownSeek, e.hasOwnSeek = target, target, true
 	}
 	// Always sent: the cached pause flag may be stale and the command is idempotent.
 	e.player.SetPause(e.roomPaused)
@@ -157,7 +166,7 @@ func (e *Engine) initRoom() {
 }
 
 // OnStartFile is called when mpv begins opening a file.
-func (e *Engine) OnStartFile() { e.loaded, e.pos, e.duration = false, 0, 0 }
+func (e *Engine) OnStartFile() { e.loaded, e.pos, e.duration, e.hasOwnSeek = false, 0, 0, false }
 
 // OnFileLoaded is called once mpv can seek in the file.
 func (e *Engine) OnFileLoaded() {
@@ -169,7 +178,13 @@ func (e *Engine) OnFileLoaded() {
 	e.apply()
 }
 
-func (e *Engine) OnTimePos(t float64)  { e.pos = t }
+func (e *Engine) OnTimePos(t float64) {
+	e.pos = t
+	// Playback has moved on, so a later seek near the target is the user's.
+	if e.hasOwnSeek && t > e.ownSeek+3 {
+		e.hasOwnSeek = false
+	}
+}
 func (e *Engine) OnDuration(d float64) { e.duration = d }
 
 // OnPauseValue receives the current pause flag after a pause change. It is read
@@ -200,8 +215,23 @@ func (e *Engine) OnSeekPosition(t float64) {
 	if math.Abs(t-e.expected()) <= tolerance {
 		return // our own remote-controlled seek
 	}
+	// On a slow stream our seek can finish after the room has moved on.
+	if e.hasOwnSeek && t > e.ownSeek-1 && t < e.ownSeek+2 {
+		return
+	}
+	e.hasOwnSeek = false
 	e.setRoom(e.roomPaused, t)
 	e.publish(actionSeek, e.roomPaused, t)
+}
+
+// OnBuffered catches up after mpv waited for data.
+func (e *Engine) OnBuffered() {
+	if !e.loaded || !e.roomKnown || e.roomPaused || e.expected()-e.pos < bufferedTolerance ||
+		e.now().Sub(e.lastCatch) < bufferedCooldown {
+		return
+	}
+	e.lastCatch = e.now()
+	e.apply()
 }
 
 // Resync jumps back to the room position, e.g. after buffering.

@@ -69,15 +69,26 @@ func (s *Session) Run(ctx context.Context) error {
 	defer cancel()
 
 	s.status("Connecting...")
-	client, err := DialRoom(ctx, endpoint)
-	if err != nil {
-		return ignoreCancel(err)
+	// Connect while mpv starts, so neither waits for the other.
+	type dialed struct {
+		client *SyncClient
+		err    error
 	}
+	dialing := make(chan dialed, 1)
+	go func() {
+		c, err := DialRoom(ctx, endpoint)
+		dialing <- dialed{c, err}
+	}()
 	mpv, err := StartMPV(ctx, bin, s.cfg.Media, s.cfg.MPVArgs...)
 	if err != nil {
 		return ignoreCancel(err)
 	}
 	defer mpv.Stop()
+	conn := <-dialing
+	if conn.err != nil {
+		return ignoreCancel(conn.err)
+	}
+	client := conn.client
 	if s.onIPC != nil {
 		s.onIPC(mpv.ipcAddr)
 	}
@@ -114,7 +125,7 @@ func (s *Session) Run(ctx context.Context) error {
 				engine.Disconnected()
 				report()
 			case ev.msg != nil:
-				if ev.msg.Peers > 0 {
+				if ev.msg.Action == actionPeers {
 					peers = ev.msg.Peers
 					report()
 				}
@@ -162,6 +173,8 @@ func (s *Session) Run(ctx context.Context) error {
 				case bool:
 					if msg.Name == "pause" {
 						mpv.Query("pause")
+					} else if msg.Name == "paused-for-cache" && !v {
+						engine.OnBuffered()
 					}
 				case float64:
 					if msg.Name == "time-pos" {

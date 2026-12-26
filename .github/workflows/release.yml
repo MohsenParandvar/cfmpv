@@ -26,10 +26,6 @@ jobs:
             archive_ext: zip
 
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: client
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,8 +33,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: client/go.mod
-          cache-dependency-path: client/go.sum
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
 
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
@@ -68,7 +64,7 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
-          go build -ldflags="-s -w -H=windowsgui" -o ../dist/cfmpv.exe .
+          go build -trimpath -ldflags="-s -w -H=windowsgui -X main.oauthClientID=${{ vars.CF_OAUTH_CLIENT_ID }}" -o dist/cfmpv.exe ./client
 
       - name: Build Linux binary
         if: runner.os == 'Linux'
@@ -77,20 +73,19 @@ jobs:
           GOOS: linux
           GOARCH: amd64
         run: |
-          mkdir -p ../dist
-          go build -ldflags="-s -w" -o ../dist/cfmpv .
+          go build -trimpath -ldflags="-s -w -X main.oauthClientID=${{ vars.CF_OAUTH_CLIENT_ID }}" -o dist/cfmpv ./client
 
       - name: Package archive (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          tar -czf "../dist/${{ matrix.artifact_name }}.tar.gz" -C ../dist cfmpv
+          tar -czf "dist/${{ matrix.artifact_name }}.tar.gz" -C dist cfmpv
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path ..\dist\cfmpv.exe -DestinationPath "..\dist\${{ matrix.artifact_name }}.zip" -Force
+          Compress-Archive -Path dist\cfmpv.exe -DestinationPath "dist\${{ matrix.artifact_name }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -100,8 +95,34 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  build-server:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build server binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for arch in amd64 arm64; do
+            GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/cfmpv-server ./server
+            tar -czf "dist/cfmpv-server-linux-$arch.tar.gz" -C dist cfmpv-server
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cfmpv-server
+          path: dist/*.tar.gz
+
   publish-release:
-    needs: build-client
+    needs: [build-client, build-server]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

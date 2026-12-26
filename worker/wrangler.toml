@@ -1,5 +1,5 @@
 name = "cfmpv-sync"
-main = "src/index.ts"
+main = "src/index.js"
 compatibility_date = "2026-01-01"
 
 [durable_objects]

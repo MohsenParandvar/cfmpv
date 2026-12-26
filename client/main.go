@@ -23,12 +23,34 @@ func main() {
 	prefs := a.Preferences()
 
 	workerEntry := widget.NewEntry()
-	workerEntry.SetPlaceHolder("wss://your-worker.workers.dev")
+	workerEntry.SetPlaceHolder("Server address or invite link")
 	workerEntry.SetText(prefs.StringWithFallback("worker_url", ""))
 
 	roomEntry := widget.NewEntry()
 	roomEntry.SetPlaceHolder("e.g. movie-night")
 	roomEntry.SetText(prefs.StringWithFallback("room_id", "default-room"))
+
+	// An invite link in either field fills in both.
+	applyInvite := func(text string) {
+		if server, room, ok := parseInvite(text); ok {
+			workerEntry.SetText(server)
+			roomEntry.SetText(room)
+		}
+	}
+	// onPaste reacts when many characters arrive at once, so that typing a link
+	// by hand is not split after the first letter of the room code.
+	onPaste := func(e *widget.Entry) {
+		length := len(e.Text)
+		e.OnChanged = func(text string) {
+			pasted := len(text)-length > 1
+			length = len(text)
+			if pasted {
+				applyInvite(text)
+			}
+		}
+	}
+	onPaste(workerEntry)
+	onPaste(roomEntry)
 
 	mediaEntry := widget.NewEntry()
 	mediaEntry.SetPlaceHolder("Choose a file or paste an HTTP/HTTPS link")
@@ -66,6 +88,8 @@ func main() {
 	}
 
 	launchBtn = widget.NewButtonWithIcon("Start and sync", theme.MediaPlayIcon(), func() {
+		applyInvite(workerEntry.Text)
+		applyInvite(roomEntry.Text)
 		cfg := Config{
 			WorkerURL: strings.TrimSpace(workerEntry.Text),
 			Room:      strings.TrimSpace(roomEntry.Text),
@@ -73,7 +97,7 @@ func main() {
 			MPVPath:   strings.TrimSpace(mpvEntry.Text),
 		}
 		if cfg.WorkerURL == "" || cfg.Room == "" || cfg.Media == "" {
-			dialog.ShowInformation("Missing information", "Enter the Worker URL, the room code and a file or link.", w)
+			dialog.ShowInformation("Missing information", "Enter the server address, the room code and a file or link.", w)
 			return
 		}
 
@@ -165,14 +189,30 @@ func main() {
 			roomEntry.SetText(hex.EncodeToString(b))
 		}
 	})
-	copyBtn := widget.NewButtonWithIcon("", theme.ContentCopyIcon(), func() {
-		a.Clipboard().SetContent(roomEntry.Text)
+	var inviteBtn *widget.Button
+	inviteBtn = widget.NewButtonWithIcon("Copy invite", theme.ContentCopyIcon(), func() {
+		applyInvite(workerEntry.Text)
+		link, err := inviteLink(workerEntry.Text, strings.TrimSpace(roomEntry.Text))
+		if err != nil {
+			dialog.ShowError(err, w)
+			return
+		}
+		a.Clipboard().SetContent(link)
+		setStatus("Invite link copied")
+	})
+	deployBtn := widget.NewButtonWithIcon("Deploy mine", theme.UploadIcon(), func() {
+		showDeploy(a, w, func(url string) {
+			workerEntry.SetText(url)
+			prefs.SetString("worker_url", url)
+		})
 	})
 
-	room := widget.NewCard("", "Room", widget.NewForm(
-		widget.NewFormItem("Worker URL", workerEntry),
-		widget.NewFormItem("Room code", container.NewBorder(nil, nil, nil,
-			container.NewHBox(copyBtn, randomBtn), roomEntry)),
+	room := widget.NewCard("", "Room", container.NewVBox(
+		widget.NewForm(
+			widget.NewFormItem("Server", container.NewBorder(nil, nil, nil, deployBtn, workerEntry)),
+			widget.NewFormItem("Room code", container.NewBorder(nil, nil, nil, randomBtn, roomEntry)),
+		),
+		inviteBtn,
 	))
 	video := widget.NewCard("", "Video", container.NewVBox(
 		container.NewBorder(nil, nil, nil, browse(pickMedia, mediaEntry), mediaEntry),

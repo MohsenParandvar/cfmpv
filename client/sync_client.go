@@ -16,7 +16,9 @@ import (
 const (
 	dialTimeout  = 10 * time.Second
 	writeTimeout = 3 * time.Second
-	pingEvery    = 20 * time.Second
+	pingEvery    = 10 * time.Second
+	pingTimeout  = 5 * time.Second
+	firstRetry   = 300 * time.Millisecond
 	maxBackoff   = 15 * time.Second
 )
 
@@ -97,7 +99,7 @@ func (s *SyncClient) emit(ctx context.Context, ev syncEvent) {
 }
 
 func (s *SyncClient) run(ctx context.Context, endpoint string, conn *websocket.Conn) {
-	backoff := time.Second
+	backoff := firstRetry
 	for {
 		if conn != nil {
 			// Drop updates from before this connection; they are stale.
@@ -110,7 +112,7 @@ func (s *SyncClient) run(ctx context.Context, endpoint string, conn *websocket.C
 				return
 			}
 			s.emit(ctx, syncEvent{disconnected: true})
-			backoff = time.Second
+			backoff = firstRetry
 		}
 		select {
 		case <-ctx.Done():
@@ -158,7 +160,7 @@ func (s *SyncClient) serve(ctx context.Context, conn *websocket.Conn) {
 			case <-connCtx.Done():
 				return
 			case <-t.C:
-				pctx, pcancel := context.WithTimeout(connCtx, dialTimeout)
+				pctx, pcancel := context.WithTimeout(connCtx, pingTimeout)
 				err := conn.Ping(pctx)
 				pcancel()
 				if err != nil {

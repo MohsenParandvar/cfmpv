@@ -91,7 +91,7 @@ func StartMPV(ctx context.Context, binPath, media string, extraArgs ...string) (
 
 	go m.readLoop()
 
-	for i, property := range []string{"pause", "time-pos", "duration"} {
+	for i, property := range []string{"pause", "time-pos", "duration", "paused-for-cache"} {
 		m.command("observe_property", i+1, property)
 	}
 	// The file may have loaded before we connected, so ask for its state too.
