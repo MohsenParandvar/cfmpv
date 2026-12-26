@@ -15,6 +15,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            # Build inside Debian: newer runner images produce binaries that
+            # require x86-64-v3 CPUs and a very recent glibc.
+            container: golang:1.23-bookworm
             goos: linux
             goarch: amd64
             artifact_name: cfmpv-linux-amd64
@@ -26,6 +29,9 @@ jobs:
             archive_ext: zip
 
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    env:
+      GOFLAGS: -buildvcs=false # git ownership checks fail inside containers
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,8 +45,8 @@ jobs:
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev xorg-dev
+          apt-get update
+          apt-get install -y --no-install-recommends libgl1-mesa-dev xorg-dev
 
       - name: Setup MSYS2 UCRT64
         if: runner.os == 'Windows'
@@ -74,6 +80,15 @@ jobs:
           GOARCH: amd64
         run: |
           go build -trimpath -ldflags="-s -w -X main.oauthClientID=${{ vars.CF_OAUTH_CLIENT_ID }}" -o dist/cfmpv ./client
+
+      - name: Check that any x86-64 CPU can run it
+        if: runner.os == 'Linux'
+        run: |
+          readelf -n dist/cfmpv
+          if readelf -n dist/cfmpv | grep -q 'x86-64-v[234]'; then
+            echo "binary requires a newer CPU level"
+            exit 1
+          fi
 
       - name: Package archive (Linux)
         if: runner.os == 'Linux'
