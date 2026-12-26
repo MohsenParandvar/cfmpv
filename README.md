@@ -12,72 +12,108 @@ Play, pause and seek stay in sync.
 
 </div>
 
-- **Light and fast.** No video is uploaded or streamed through the server.
-- **One invite link.** Friends paste it into the app and they are in.
-- **Web remote.** Open the link on your phone to pause or skip.
-- **Your own server.** Cloudflare (free plan works) or any machine you have.
+## How it works
 
-## Start watching
+A tiny **server** passes play, pause and seek between you and your friends.
+The video never goes through it. One person sets the server up once; everyone
+else just pastes an invite link.
 
-1. Install [mpv](https://mpv.io) and get cfmpv from [Releases](https://github.com/MohsenParandvar/cfmpv/releases).
-2. Enter a server address (see below), press **Random** for a room code, then **Copy invite** and send it to your friends.
-3. Choose your video and press **Start and sync**.
+## Watch
 
-Friends only need to paste the invite link into the **Server** field.
+1. Install [mpv](https://mpv.io).
+2. Download the app for **Windows** or **Linux** from [Releases](https://github.com/MohsenParandvar/cfmpv/releases/latest).
+3. Paste your friend's invite link into **Server**, choose the video, press **Start and sync**.
 
-> Anyone with the invite link can control the room. Share it only with your friends.
+Starting the room yourself? Enter your server address, press **Random**, then
+**Copy invite** and send the link. You can also open it on your phone and use it
+as a remote.
 
-## Get a server
+> Anyone with the invite link can control the room.
 
-Only one person in the group needs to do this.
+## Set up a server
 
-### Cloudflare, from the app
+Pick **one**. If you are not sure, pick Cloudflare.
 
-Press **Deploy mine**. Your browser opens Cloudflare with the right permissions
-already selected: create the token, paste it into the app, done. The token is
-not saved.
+### Option 1: Cloudflare (no machine needed, free plan works)
 
-If your Cloudflare account has never used Workers, open *Workers & Pages* in the
-dashboard once to get your `workers.dev` address.
+1. Press **Deploy mine** in the app.
+2. Your browser opens Cloudflare. Sign in and create the token.
+3. Paste the token into the app. Done.
 
-<details>
-<summary>Cloudflare, from the command line</summary>
+First time using Workers? Open *Workers & Pages* in the Cloudflare dashboard
+once, then try again.
+
+### Option 2: Your own Linux server
+
+Download and run it:
 
 ```sh
-cd worker
-npm install
-npm run deploy
+curl -L https://github.com/MohsenParandvar/cfmpv/releases/latest/download/cfmpv-server-linux-amd64.tar.gz | tar xz
+./cfmpv-server
+```
+
+In the app, use `http://YOUR_SERVER_IP:8787` (open port 8787 in your firewall).
+
+For an ARM machine such as a Raspberry Pi with a 64-bit system, replace `amd64`
+with `arm64`.
+
+<details>
+<summary>Keep it running after you log out or reboot</summary>
+
+Run this in the folder that holds `cfmpv-server`:
+
+```sh
+sudo install cfmpv-server /usr/local/bin/
+sudo tee /etc/systemd/system/cfmpv.service >/dev/null <<'UNIT'
+[Unit]
+Description=cfmpv server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/cfmpv-server
+DynamicUser=yes
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl enable --now cfmpv
 ```
 
 </details>
 
-### Your own machine
+<details>
+<summary>Use a domain with HTTPS</summary>
+
+With [Caddy](https://caddyserver.com):
 
 ```sh
-docker build -t cfmpv-server .
-docker run -d --restart unless-stopped -p 8787:8787 cfmpv-server
+caddy reverse-proxy --from watch.example.com --to :8787
 ```
 
-Or without Docker: `go run ./server -addr :8787`.
+Or give the server your certificate with `-tls-cert` and `-tls-key`.
 
-Use `http://your-server:8787` in the app. For access over the internet, put it
-behind HTTPS (for example `caddy reverse-proxy --from watch.example.com --to :8787`)
-or pass `-tls-cert` and `-tls-key`. Rooms are kept in memory, so they reset when
-the server restarts.
+</details>
 
-## Build the app
-
-Needs Go 1.23+ and a C compiler. On Linux also `libgl1-mesa-dev xorg-dev`.
-
-```sh
-go build -o cfmpv ./client
-```
-
-On Linux the file dialog comes from your desktop (XDG portal, `zenity` or
-`kdialog`). Windows uses the Explorer dialog.
+## For developers
 
 <details>
-<summary>Optional: "Sign in with Cloudflare" instead of a token</summary>
+<summary>Build from source</summary>
+
+Needs Go 1.23+. The app also needs a C compiler, and on Linux
+`libgl1-mesa-dev xorg-dev`.
+
+```sh
+go build -o cfmpv ./client          # desktop app
+go build -o cfmpv-server ./server   # server
+docker build -t cfmpv-server .      # server as a Docker image
+cd worker && npm install && npm run deploy   # Worker from the command line
+```
+
+</details>
+
+<details>
+<summary>"Sign in with Cloudflare" instead of a token</summary>
 
 Create an OAuth client in the Cloudflare dashboard (*Manage account → OAuth clients*):
 
@@ -85,26 +121,17 @@ Create an OAuth client in the Cloudflare dashboard (*Manage account → OAuth cl
 - redirect URL: `http://localhost:53682/callback`
 - scopes: `workers-scripts.write`, `account-settings.read`
 
-Then build with its ID, or set the repository variable `CF_OAUTH_CLIENT_ID` for releases:
-
-```sh
-go build -ldflags "-X main.oauthClientID=YOUR_CLIENT_ID" -o cfmpv ./client
-```
-
-A private client only works for members of your own account. To let others use
-it, make it public, which requires verifying a domain.
+Build with `-ldflags "-X main.oauthClientID=YOUR_CLIENT_ID"`, or set the
+repository variable `CF_OAUTH_CLIENT_ID` for releases. A private client only
+works for your own account; making it public requires a verified domain.
 
 </details>
 
-## Project layout
+<details>
+<summary>Tests and layout</summary>
 
-| Folder | What it is |
-| --- | --- |
-| `client/` | Desktop app (Go, Fyne) |
-| `worker/` | Cloudflare Worker and the web page |
-| `server/` | The same server for your own machine |
-
-## Test
+`client/` is the desktop app, `worker/` the Cloudflare Worker and web page,
+`server/` the self-hosted server.
 
 ```sh
 go test ./...
@@ -112,3 +139,5 @@ go test ./...
 # End to end with real mpv (Linux). Start a server first.
 CFMPV_E2E_WORKER=http://127.0.0.1:8787 CFMPV_E2E_MEDIA=/path/to/long-video.mp4 go test -v -run E2E ./client
 ```
+
+</details>
